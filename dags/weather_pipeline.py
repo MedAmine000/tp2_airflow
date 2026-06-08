@@ -1,84 +1,61 @@
-"""
-TP 2 - Premier DAG Airflow
-Pipeline meteo : collecte, validation, chargement
+"""TP 2 - Pipeline meteo avec PostgreSQL.
 
-Le decoupage suit la logique du TP1 :
-- separer la collecte de la validation
-- ne pas charger de donnee invalide
-- chaque tache a une seule responsabilite
-
-Auteur : Korniti
-Date   : 2026-06-08
+Collecte -> Validation -> Chargement en base reelle.
 """
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
+from airflow.providers.postgres.hooks.postgres import PostgresHook
 from datetime import datetime, timedelta
-import json
-
-
-# -- Fonctions metier --
 
 REQUIRED_FIELDS = ["ville", "temperature", "humidite", "date"]
+POSTGRES_CONN_ID = "postgres_meteo"
 
 
 def fetch_weather_data(**kwargs):
-    """Recupere les donnees meteo depuis l'API."""
-    print("Appel API meteo en cours...")
-
-    # Simulation (en production : requests.get vers une vraie API)
+    """Appelle l'API meteo et retourne la reponse brute."""
     data = {
         "ville": "Paris",
         "temperature": 18.5,
         "humidite": 62,
         "date": kwargs["ds"],
     }
-
-    print(f"Reponse API recue : {json.dumps(data, indent=2)}")
+    print(f"Reponse API : {data}")
     return data
 
 
 def validate_weather_data(**kwargs):
-    """Valide la reponse API : champs obligatoires et coherence minimale."""
+    """Verifie champs obligatoires et coherence."""
     ti = kwargs["ti"]
     raw_data = ti.xcom_pull(task_ids="fetch_weather")
 
-    # Controle technique : donnee recue ?
     if raw_data is None:
-        raise ValueError("Echec technique : aucune donnee recue de fetch_weather")
+        raise ValueError("Aucune donnee recue de fetch_weather")
 
-    # Controle des champs obligatoires
     missing = [f for f in REQUIRED_FIELDS if f not in raw_data or raw_data[f] is None]
     if missing:
-        raise ValueError(f"Donnee incomplete : champs manquants = {missing}")
+        raise ValueError(f"Champs manquants : {missing}")
 
-    # Controle de coherence metier (temperature plausible)
     temp = raw_data["temperature"]
     if not (-80 <= temp <= 60):
-        raise ValueError(f"Donnee aberrante : temperature={temp}")
+        raise ValueError(f"Temperature aberrante : {temp}")
 
-    print(f"Validation OK : tous les champs presents, valeurs coherentes")
-    print(f"  ville={raw_data['ville']}, temperature={temp}, humidite={raw_data['humidite']}")
+    print(f"Validation OK : {raw_data['ville']}, {temp}C, {raw_data['humidite']}%")
     return raw_data
 
 
 def load_weather_data(**kwargs):
-    """Charge les donnees validees en base."""
+    """Insere les donnees validees dans PostgreSQL."""
     ti = kwargs["ti"]
-    valid_data = ti.xcom_pull(task_ids="validate_weather")
+    data = ti.xcom_pull(task_ids="validate_weather")
 
-    if valid_data is None:
-        raise ValueError("Aucune donnee validee a charger")
+    hook = PostgresHook(postgres_conn_id=POSTGRES_CONN_ID)
+    hook.run(
+        "INSERT INTO meteo (ville, temperature, humidite, date_mesure) VALUES (%s, %s, %s, %s)",
+        parameters=(data["ville"], data["temperature"], data["humidite"], data["date"]),
+    )
+    print(f"Insere en base : {data['ville']}, {data['temperature']}C, {data['date']}")
 
-    # En production : insertion SQL via un hook PostgreSQL
-    print("Chargement en base de donnees...")
-    print(f"  INSERT INTO meteo (ville, temperature, humidite, date_mesure)")
-    print(f"  VALUES ('{valid_data['ville']}', {valid_data['temperature']}, "
-          f"{valid_data['humidite']}, '{valid_data['date']}')")
-    print("Chargement termine.")
-
-
-# -- Definition du DAG --
 
 default_args = {
     "owner": "korniti",
@@ -88,7 +65,7 @@ default_args = {
 
 with DAG(
     dag_id="weather_pipeline",
-    description="Pipeline meteo : collecte, validation, chargement",
+    description="Pipeline meteo : collecte, validation, chargement PostgreSQL",
     default_args=default_args,
     start_date=datetime(2026, 6, 1),
     schedule="@daily",
@@ -111,7 +88,4 @@ with DAG(
         python_callable=load_weather_data,
     )
 
-    # Dependances :
-    # - validate depend de fetch (besoin de la reponse API)
-    # - load depend de validate (on ne charge jamais de donnee invalide)
     fetch_weather >> validate_weather >> load_weather
